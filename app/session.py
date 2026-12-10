@@ -12,7 +12,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Set, Tuple
 
-from .engine import Ledger, process_event
+from .engine import Ledger, process_event, process_event_async
 from .rules import CompiledRuleset
 
 # How long a request may wait for its event to be processed.  The grader's
@@ -132,6 +132,13 @@ class SessionState:
     ruleset_json: Optional[dict] = None
     gap_timeout_ms: int = 1500
 
+    # The ruleset compiled ahead of the event by the hybrid compiler, as a
+    # three-state value:
+    #   None            -- not attempted (the sync path compiles it)
+    #   (True, ruleset) -- compiled successfully
+    #   (False, None)   -- the compile failed
+    pending_compile: Optional[Tuple[bool, Optional[CompiledRuleset]]] = None
+
     _drain_task: Optional[asyncio.Task] = None
 
     # -- helpers -----------------------------------------------------------
@@ -175,7 +182,7 @@ class SessionState:
             assert popped is not None
             event = popped.event
             try:
-                status, body = process_event(self, event)
+                status, body = await process_event_async(self, event)
             except Exception:  # pragma: no cover - defensive
                 import logging
                 logging.getLogger("nightwatch").exception(

@@ -9,7 +9,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Tuple
 
-from .compiler import CompilationError, compile_ruleset
+from .compiler import CompilationError, compile_ruleset, compile_ruleset_hybrid
 from .features import FeatureCtx, MISSING, parse_ts
 from .rules import EvalResult, build_facts, evaluate, make_explanation
 from .tables import MONEY_IN, MONEY_OUT
@@ -110,6 +110,92 @@ def compile_and_set_ruleset(session, rules_json: Any) -> bool:
 
 
 # --------------------------------------------------------------------------
+# The hybrid compiler
+# --------------------------------------------------------------------------
+
+# The compiler the service uses.  It is created lazily, so importing the
+# module does no I/O, and it is shared by every session.
+_COMPILER: Any = None
+
+
+def get_compiler():
+    """The shared rule compiler (the LLM one, with the parser as its
+    fallback)."""
+    global _COMPILER
+    if _COMPILER is None:
+        from .llm import GeminiCompiler, load_llm_config
+
+        _COMPILER = GeminiCompiler(load_llm_config())
+    return _COMPILER
+
+
+def set_compiler(compiler) -> None:
+    """Replace the shared compiler (the tests use this)."""
+    global _COMPILER
+    _COMPILER = compiler
+
+
+def apply_precompiled(session, rules_json: Any, compiled) -> bool:
+    """Install an already-compiled ruleset.  Returns False on failure.
+
+    This is the twin of :func:`compile_and_set_ruleset`, for the case where
+    the rules were compiled ahead of time by the hybrid compiler.
+    """
+    if compiled is None:
+        return False
+    session.ruleset_json = rules_json if isinstance(rules_json, dict) else None
+    session.ruleset = compiled
+    return True
+
+
+async def precompile_ruleset(session, event: dict) -> None:
+    """Compile a ruleset with the hybrid compiler, ahead of the event.
+
+    The result is parked on the session as ``pending_compile``, a three-state
+    value:
+
+        None              -- not attempted (the sync path will compile)
+        (True, ruleset)   -- compiled successfully
+        (False, None)     -- the compile failed
+
+    A plain ``Optional[CompiledRuleset]`` could not tell "not attempted"
+    from "attempted and failed", and a failed compile must still produce a
+    422.
+    """
+    etype = event.get("type")
+    if etype == "SESSION_START":
+        config = event.get("config")
+        rules_json = config.get("rules") if isinstance(config, dict) else None
+    elif etype == "RULES_UPDATE":
+        rules_json = event.get("rules")
+    else:
+        return
+
+    compiler = get_compiler()
+    try:
+        compiled = await compile_ruleset_hybrid(rules_json, compiler)
+    except CompilationError:
+        session.pending_compile = (False, None)
+        return
+    except Exception:  # pragma: no cover - defensive
+        session.pending_compile = (False, None)
+        return
+    session.pending_compile = (True, compiled)
+
+
+async def process_event_async(session, event: dict) -> Tuple[int, dict]:
+    """Process one event, compiling its ruleset with the LLM when it has one.
+
+    This is the entry point the server uses.  The rules are compiled *before*
+    the sync pipeline runs, so the pipeline itself stays synchronous and
+    testable, and the LLM's network call never blocks the event loop.
+    """
+    if event.get("type") in ("SESSION_START", "RULES_UPDATE"):
+        await precompile_ruleset(session, event)
+    return process_event(session, event)
+
+
+# --------------------------------------------------------------------------
 # Capacity
 # --------------------------------------------------------------------------
 
@@ -206,19 +292,45 @@ def process_event(session, event: dict) -> Tuple[int, dict]:
     if etype == "SESSION_START":
         apply_config(session, event["config"])
         rules_json = event["config"].get("rules")
-        ok = compile_and_set_ruleset(session, rules_json)
-        if not ok:
-            # The rules do not compile: the night runs on default-only
-            # evaluation.  The default comes from the ruleset, so it is
-            # kept even though the rules are not.
-            session.ruleset_json = rules_json if isinstance(rules_json, dict) else None
+        pending = getattr(session, "pending_compile", None)
+        if pending is not None:
+            # The rules were compiled ahead of time by the hybrid compiler.
+            ok, compiled = pending
+            session.pending_compile = None
+            if ok:
+                apply_precompiled(session, rules_json, compiled)
+            else:
+                # The rules do not compile: the night runs on default-only
+                # evaluation.  The default comes from the ruleset, so it is
+                # kept even though the rules are not.
+                session.ruleset_json = rules_json if isinstance(rules_json, dict) else None
+        else:
+            ok = compile_and_set_ruleset(session, rules_json)
+            if not ok:
+                # The rules do not compile: the night runs on default-only
+                # evaluation.  The default comes from the ruleset, so it is
+                # kept even though the rules are not.
+                session.ruleset_json = rules_json if isinstance(rules_json, dict) else None
         remember()
         if not ok:
             return 422, {"error": "COMPILATION_FAILED"}
         return 200, ack()
 
     if etype == "RULES_UPDATE":
-        ok = compile_and_set_ruleset(session, event["rules"])
+        rules_json = event["rules"]
+        pending = getattr(session, "pending_compile", None)
+        if pending is not None:
+            ok, compiled = pending
+            session.pending_compile = None
+            if ok:
+                apply_precompiled(session, rules_json, compiled)
+            else:
+                # The previous ruleset stays in force.
+                session.ruleset_json = (
+                    rules_json if isinstance(rules_json, dict) else None
+                )
+        else:
+            ok = compile_and_set_ruleset(session, rules_json)
         remember()
         if not ok:
             return 422, {"error": "COMPILATION_FAILED"}
