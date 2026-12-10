@@ -1,0 +1,13 @@
+services:
+  - type: web
+    name: night-watch
+    runtime: docker
+    # PAID on purpose: the free tier sleeps after 15 minutes of inactivity
+    # and dies when the monthly hours run out.  The service must stay up
+    # for the whole evaluation window.
+    plan: starter
+    region: singapore
+    healthCheckPath: /health
+    envVars:
+      - key: PYTHONUNBUFFERED
+        value: "1"
