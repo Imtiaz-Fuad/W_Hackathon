@@ -11,3 +11,8 @@ services:
     envVars:
       - key: PYTHONUNBUFFERED
         value: "1"
+      # The Gemini key.  sync: false means it is NOT taken from this file:
+      # set it in the Render dashboard, so it is never committed.  With no
+      # key the service falls back to the deterministic parser alone.
+      - key: GEMINI_API_KEY
+        sync: false

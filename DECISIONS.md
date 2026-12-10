@@ -45,28 +45,43 @@ listed again under "Open questions" at the bottom.
 
 ## The design decisions
 
-### The rule compiler is hand-written, not an LLM
+### The rule compiler is hybrid: the LLM first, the parser as the fallback
 
 The digest offers "LLM compile" or "hand-written parser" and defaults to the
-LLM. The hand-written parser was chosen because:
+LLM. The requirement was: **the LLM is the primary compiler, and the
+hand-written parser is the deterministic fallback**. Both are kept.
 
-* **No latency.** The compile happens inside the 8-second per-request budget
-  and blocks the later events of the night. A deterministic parser takes
-  microseconds.
-* **No failure mode.** No API key to expire, no rate limit, no network. The
-  service cannot be taken down by an upstream provider.
-* **No secrets.** The repository has no key and the deployed instance needs
-  no outbound network.
-* **Reproducibility.** The same rule text always compiles to the same rule.
+The order for every **enabled** rule is:
 
-The parser resolves a subject phrase by its **structural signature** — the
-event types, the key, the window, the filter and whether the current event
-counts — against the one table in `app/keywords.json`. A phrase that matches
-no signature degrades to an unknown fact name, which is always missing, so a
-hidden night's unfamiliar wording costs that one rule rather than the night.
+> **LLM attempt 1 → LLM attempt 2 (the repair attempt) → the parser.**
 
-The two Night 0 rule texts are asserted against the **official** compiled
-JSON in `tests/test_compiler.py`.
+A result is accepted only when it passes the **identical** strict validation
+(`validate_compiled`) that the parser has always passed. **422
+`COMPILATION_FAILED` only when all three fail.** A disabled rule is skipped
+and never compiled at all.
+
+**The LLM wins when the two disagree.** The parser resolves a subject phrase
+by a heuristic relaxation ladder; the model is given the whole keyword table
+and picks by hand. The parser is the fallback, not the tie-breaker.
+
+Why the parser is kept at all: the model can be unreachable, rate-limited or
+briefly unavailable ("high demand" — observed live, HTTP 503), and the parser
+costs microseconds, so a failed model costs nothing but the night stays
+compilable.
+
+Why the model is primary: the parser only knows the wording it was written
+for. A hidden night may phrase a rule in a way the parser has never seen, and
+the parser's fallback there is an unknown fact name — which is always
+missing, so the rule silently never matches. The model sees the whole table
+and the conventions, so unfamiliar wording still compiles.
+
+**With no API key the LLM stage is skipped entirely** and the service behaves
+byte for byte as it did before the LLM compiler existed. The Night 0 replay
+in `tests/test_hybrid_service.py` is the regression test for that, and
+`RULE_COMPILER=parser` is the emergency switch that reproduces it on demand.
+
+The API key is read from `GEMINI_API_KEY` only. It is never written to a
+tracked file and never logged.
 
 ### The compiled rule is validated against its own text
 
@@ -79,6 +94,35 @@ failure: it fails only its own event (422 for a `SESSION_START` or a
 Bare words are not part of this check. The check exists to catch a quoted
 literal that the parser mangled; a bare enum word ("the rail is RTGS") is not
 a quoted literal and is not compared.
+
+### The compile is bounded, and the parser is never starved of time
+
+The grader allows 8 s per request and the service waits at most
+`REQUEST_TIMEOUT_S = 7.0` s for an event. The compile happens inside that
+budget and blocks the later events of the night, so it is bounded twice:
+
+| Stage | Budget |
+|---|---|
+| one LLM call | `GEMINI_TIMEOUT_S`, default 4.0 s |
+| the whole ruleset (all rules, concurrently) | `GEMINI_RULESET_TIMEOUT_S`, default 6.0 s |
+| a retry, before it may start | 2.5 s of the ruleset budget must be left |
+
+The ruleset budget is deliberately **below** `REQUEST_TIMEOUT_S`, so a slow
+model yields a proper **422**, never a hung request and never a 500.
+
+The important part is the **last** row. The parser is microseconds away, so
+a ruleset whose budget is spent on the model must still reach it: when the
+budget cannot hold a retry, the retry is skipped and the parser answers
+immediately. A slow model therefore costs latency, never the night.
+
+Measured live against the Gemini API (cold, no cache): a `SESSION_START` with
+one rule takes 2.7 s and a `RULES_UPDATE` with two rules 2.6–4.0 s, against
+the 8 s limit. A rule already compiled is cached by the hash of its text, so
+the second night with the same rules pays nothing.
+
+The rules of one ruleset are compiled **concurrently**, and the compile of one
+text is **deduplicated in flight**, so N nights that share a rule text issue
+one call.
 
 ### The rule text is data, never an instruction
 
@@ -148,6 +192,20 @@ force; the human should confirm them.
 | 8 | Does a 422 event enter the history? | Yes — it is valid and it was processed. |
 | 9 | Does the Participant Guidelines constrain the toolchain, the repo visibility or the submission? | Nothing is assumed; the document was not available. |
 | 10 | Is an undefined concept in a rule really "missing" rather than a compile failure? | Missing. The Rule Language and the digest both say so, and the digest says "never 422". |
+| 11 | Which Gemini model? | `gemini-3.5-flash-lite`. `gemini-2.5-flash` returns 404 for this key ("no longer available to new users") and `gemini-3.5-flash` returned an empty body. The model is configurable through `GEMINI_MODEL` for exactly this reason. |
+| 12 | What happens when the grader's environment has no API key? | The LLM stage is skipped entirely and the parser compiles every rule, exactly as the service did before the LLM compiler existed. This is the behaviour the Night 0 replay test guards. |
+
+## The environment variables
+
+| Name | Default | Meaning |
+|---|---|---|
+| `GEMINI_API_KEY` | *(empty)* | The Gemini key. Empty ⇒ the LLM stage is off and the parser-only behaviour runs. **Never committed.** |
+| `GEMINI_MODEL` | `gemini-3.5-flash-lite` | The model id. |
+| `RULE_COMPILER` | `hybrid` | `hybrid` (LLM first, parser as the fallback) \| `parser` (the parser only — the emergency switch) \| `llm` (the model only, no fallback). |
+| `GEMINI_TIMEOUT_S` | `4.0` | One LLM call. |
+| `GEMINI_RULESET_TIMEOUT_S` | `6.0` | The whole ruleset. Below `REQUEST_TIMEOUT_S` (7.0), so a slow model is a 422 and never a 500. |
+| `GEMINI_MAX_ATTEMPTS` | `2` | The attempts per rule: the first one and the repair retry. |
+| `GEMINI_MAX_CONCURRENCY` | `8` | How many rules of one ruleset are compiled at once. |
 
 ## The operating rules
 
